@@ -1,9 +1,12 @@
 import gc
+import logging
 import os
 
 import cv2
 import numpy as np
 import onnxruntime as ort
+
+logger = logging.getLogger(__name__)
 
 try:
     cv2.setNumThreads(1)
@@ -14,8 +17,10 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
-CAMINHO_MODELO = "best.onnx"
-TAMANHO_ENTRADA = 416
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CAMINHO_MODELO = os.path.join(BASE_DIR, "best.onnx")
+
+TAMANHO_ENTRADA_PADRAO = 416
 CONF_MINIMA = 0.25
 IOU_NMS = 0.50
 MAX_DETECCOES = 3
@@ -35,6 +40,7 @@ def carregar_sessao():
     SESSAO_TENTADA = True
 
     if not os.path.exists(CAMINHO_MODELO):
+        logger.error("Modelo ONNX não encontrado em: %s", CAMINHO_MODELO)
         return None
 
     try:
@@ -49,10 +55,22 @@ def carregar_sessao():
             sess_options=opcoes,
             providers=["CPUExecutionProvider"],
         )
-    except Exception:
+    except Exception as erro:
+        logger.exception("Falha ao carregar sessão ONNX: %s", erro)
         SESSAO = None
 
     return SESSAO
+
+
+def obter_tamanho_entrada(sessao):
+    """Lê a dimensão esperada pelo modelo ONNX (ex: 416 ou 640)."""
+    try:
+        shape = sessao.get_inputs()[0].shape
+        if len(shape) >= 4 and isinstance(shape[2], int) and shape[2] > 0:
+            return shape[2]
+    except Exception:
+        pass
+    return TAMANHO_ENTRADA_PADRAO
 
 
 def letterbox(imagem_bgr, tamanho):
@@ -90,8 +108,9 @@ def detectar_com_onnx(img_bgr):
         return []
 
     altura_original, largura_original = img_bgr.shape[:2]
+    tamanho_entrada = obter_tamanho_entrada(sessao)
 
-    entrada, razao, pad_x, pad_y = letterbox(img_bgr, TAMANHO_ENTRADA)
+    entrada, razao, pad_x, pad_y = letterbox(img_bgr, tamanho_entrada)
 
     tensor = cv2.cvtColor(entrada, cv2.COLOR_BGR2RGB)
     tensor = tensor.astype(np.float32) / 255.0
@@ -142,11 +161,9 @@ def detectar_com_onnx(img_bgr):
         return []
 
     indices = np.array(indices).flatten()
-
     deteccoes = []
 
     for i in indices[:MAX_DETECCOES]:
-        # Desfaz o letterbox e volta para a escala da foto original.
         cx1 = (x1[i] - pad_x) / razao
         cy1 = (y1[i] - pad_y) / razao
         cx2 = (x1[i] + larg[i] - pad_x) / razao
@@ -214,7 +231,7 @@ def fallback_opencv(img_bgr):
             clipLimit=2.0, tileGridSize=(8, 8)
         ).apply(cinza)
 
-        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (25, 7))
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (25, 25))
         gradiente = cv2.morphologyEx(cinza, cv2.MORPH_GRADIENT, kernel)
 
         _, binaria = cv2.threshold(
@@ -226,6 +243,8 @@ def fallback_opencv(img_bgr):
         contornos, _ = cv2.findContours(
             binaria, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
         )
+        # Prioriza os maiores contornos (a etiqueta inteira, não linhas isoladas)
+        contornos = sorted(contornos, key=cv2.contourArea, reverse=True)
 
         area_total = imagem.shape[0] * imagem.shape[1]
 
@@ -238,9 +257,10 @@ def fallback_opencv(img_bgr):
             proporcao = w / h
             area_relativa = (w * h) / area_total
 
-            if not (1.5 <= proporcao <= 6.0):
+            # Aceita etiquetas tanto na vertical quanto na horizontal
+            if not (0.35 <= proporcao <= 6.0):
                 continue
-            if not (0.008 <= area_relativa <= 0.70):
+            if not (0.02 <= area_relativa <= 0.85):
                 continue
 
             if escala != 1.0:
@@ -261,8 +281,8 @@ def fallback_opencv(img_bgr):
             if len(resultados) >= 3:
                 break
 
-    except Exception:
-        pass
+    except Exception as erro:
+        logger.exception("Erro no fallback OpenCV: %s", erro)
 
     finally:
         if imagem is not img_bgr:
@@ -290,8 +310,8 @@ def extrair_candidatos_etiqueta(imagem_bytes):
                 candidatos.append(
                     {"imagem": recorte, "confianca": conf, "metodo": "yolo"}
                 )
-    except Exception:
-        pass
+    except Exception as erro:
+        logger.exception("Erro durante inferência ONNX: %s", erro)
 
     if not candidatos:
         candidatos = fallback_opencv(img_bgr)
